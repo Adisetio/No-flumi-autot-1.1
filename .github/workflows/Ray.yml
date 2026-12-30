@@ -1,0 +1,331 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tulis source mod
+        run: |
+          cat > build.gradle <<'END'
+          plugins { id 'fabric-loom' version '1.6-SNAPSHOT' }
+
+          version = '2.2.0'
+          group = 'com.endtotem'
+
+          repositories {
+              maven { url = 'https://maven.terraformersmc.com/releases/' }
+          }
+
+          dependencies {
+              modCompileOnly('com.terraformersmc:modmenu:7.2.2') { transitive = false }
+              minecraft 'com.mojang:minecraft:1.20.1'
+              mappings 'net.fabricmc:yarn:1.20.1+build.10:v2'
+              modImplementation 'net.fabricmc:fabric-loader:0.15.11'
+          }
+
+          tasks.withType(JavaCompile).configureEach { options.release = 17 }
+          END
+          cat > gradle.properties <<'END'
+          org.gradle.jvmargs=-Xmx2G
+          END
+          cat > settings.gradle <<'END'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'endtotem'
+          END
+          mkdir -p src/main/java/com/autototem
+          cat > src/main/java/com/autototem/ConfigScreen.java <<'END'
+          package com.autototem;
+
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.widget.ButtonWidget;
+          import net.minecraft.text.Text;
+
+          public class ConfigScreen extends Screen {
+              private final Screen parent;
+
+              public ConfigScreen(Screen parent) {
+                  super(Text.literal("End Skip + Auto Totem"));
+                  this.parent = parent;
+              }
+
+              private static Text label(String name, boolean on) {
+                  return Text.literal(name + ": " + (on ? "ON" : "OFF"));
+              }
+
+              @Override
+              protected void init() {
+                  int x = this.width / 2 - 100;
+                  int y = this.height / 2 - 34;
+                  this.addDrawableChild(ButtonWidget.builder(label("Auto Totem", Toggle.enabled), b -> {
+                      Toggle.flip();
+                      b.setMessage(label("Auto Totem", Toggle.enabled));
+                  }).dimensions(x, y, 200, 20).build());
+                  this.addDrawableChild(ButtonWidget.builder(label("Skip End", Toggle.skipEnd), b -> {
+                      Toggle.flipSkipEnd();
+                      b.setMessage(label("Skip End", Toggle.skipEnd));
+                  }).dimensions(x, y + 24, 200, 20).build());
+                  this.addDrawableChild(ButtonWidget.builder(Text.literal("Done"), b -> this.close())
+                          .dimensions(x, y + 56, 200, 20).build());
+              }
+
+              @Override
+              public void render(DrawContext context, int mouseX, int mouseY, float delta) {
+                  this.renderBackground(context);
+                  context.drawCenteredTextWithShadow(this.textRenderer, this.title, this.width / 2, 20, 0xFFFFFF);
+                  super.render(context, mouseX, mouseY, delta);
+              }
+
+              @Override
+              public void close() {
+                  this.client.setScreen(this.parent);
+              }
+          }
+          END
+          mkdir -p src/main/java/com/autototem
+          cat > src/main/java/com/autototem/ModMenuIntegration.java <<'END'
+          package com.autototem;
+
+          import com.terraformersmc.modmenu.api.ConfigScreenFactory;
+          import com.terraformersmc.modmenu.api.ModMenuApi;
+
+          public class ModMenuIntegration implements ModMenuApi {
+              @Override
+              public ConfigScreenFactory<?> getModConfigScreenFactory() {
+                  return ConfigScreen::new;
+              }
+          }
+          END
+          mkdir -p src/main/java/com/autototem
+          cat > src/main/java/com/autototem/Toggle.java <<'END'
+          package com.autototem;
+
+          import java.io.IOException;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import net.fabricmc.loader.api.FabricLoader;
+
+          public final class Toggle {
+              // Status OFF disimpan sebagai file, jadi tetap diingat setelah game ditutup.
+              private static final Path OFF = FabricLoader.getInstance().getConfigDir().resolve("autototem.off");
+              public static boolean enabled = !Files.exists(OFF);
+
+              private static final Path ANIM = FabricLoader.getInstance().getConfigDir().resolve("endanim.show");
+              // true = animasi End dilewati.
+              public static boolean skipEnd = !Files.exists(ANIM);
+
+              public static void flipSkipEnd() {
+                  skipEnd = !skipEnd;
+                  try {
+                      if (skipEnd) Files.deleteIfExists(ANIM);
+                      else if (!Files.exists(ANIM)) Files.createFile(ANIM);
+                  } catch (IOException ignored) {
+                  }
+              }
+
+              public static void flip() {
+                  enabled = !enabled;
+                  try {
+                      if (enabled) Files.deleteIfExists(OFF);
+                      else if (!Files.exists(OFF)) Files.createFile(OFF);
+                  } catch (IOException ignored) {
+                  }
+              }
+          }
+          END
+          mkdir -p src/main/java/com/autototem/mixin
+          cat > src/main/java/com/autototem/mixin/AutoTotemMixin.java <<'END'
+          package com.autototem.mixin;
+
+          import com.autototem.Toggle;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.item.Items;
+          import net.minecraft.screen.slot.SlotActionType;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.Unique;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(MinecraftClient.class)
+          public class AutoTotemMixin {
+              @Unique private int autototem$delay;
+
+              @Inject(method = "tick", at = @At("TAIL"))
+              private void autototem$tick(CallbackInfo ci) {
+                  MinecraftClient mc = (MinecraftClient) (Object) this;
+                  ClientPlayerEntity p = mc.player;
+                  if (!Toggle.enabled) return;
+                  if (p == null || mc.interactionManager == null || !p.isAlive() || p.isSpectator()) return;
+                  if (autototem$delay > 0) { autototem$delay--; return; }
+                  if (p.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING)) return;
+                  // Jangan ganggu saat peti terbuka atau sedang memegang item di kursor.
+                  if (p.currentScreenHandler != p.playerScreenHandler) return;
+                  if (!p.playerScreenHandler.getCursorStack().isEmpty()) return;
+                  for (int slot = 9; slot <= 44; slot++) {
+                      if (p.playerScreenHandler.getSlot(slot).getStack().isOf(Items.TOTEM_OF_UNDYING)) {
+                          // Tombol 40 = tukar dengan tangan kiri.
+                          mc.interactionManager.clickSlot(p.playerScreenHandler.syncId, slot, 40, SlotActionType.SWAP, p);
+                          autototem$delay = 1;
+                          return;
+                      }
+                  }
+              }
+          }
+          END
+          mkdir -p src/main/java/com/autototem/mixin
+          cat > src/main/java/com/autototem/mixin/InventoryScreenMixin.java <<'END'
+          package com.autototem.mixin;
+
+          import com.autototem.Toggle;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.screen.ingame.InventoryScreen;
+          import net.minecraft.client.gui.widget.ButtonWidget;
+          import net.minecraft.text.Text;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(InventoryScreen.class)
+          public abstract class InventoryScreenMixin extends Screen {
+              protected InventoryScreenMixin(Text title) {
+                  super(title);
+              }
+
+              @Inject(method = "init", at = @At("TAIL"))
+              private void autototem$button(CallbackInfo ci) {
+                  this.addDrawableChild(ButtonWidget.builder(
+                          Text.literal("Auto Totem: " + (Toggle.enabled ? "ON" : "OFF")),
+                          button -> {
+                              Toggle.flip();
+                              button.setMessage(Text.literal("Auto Totem: " + (Toggle.enabled ? "ON" : "OFF")));
+                          }).dimensions(4, 4, 110, 20).build());
+                  this.addDrawableChild(ButtonWidget.builder(
+                          Text.literal("Skip End: " + (Toggle.skipEnd ? "ON" : "OFF")),
+                          button -> {
+                              Toggle.flipSkipEnd();
+                              button.setMessage(Text.literal("Skip End: " + (Toggle.skipEnd ? "ON" : "OFF")));
+                          }).dimensions(4, 28, 110, 20).build());
+              }
+          }
+          END
+          mkdir -p src/main/java/com/noendanim/mixin
+          cat > src/main/java/com/noendanim/mixin/DownloadingTerrainScreenMixin.java <<'END'
+          package com.noendanim.mixin;
+
+          import com.autototem.Toggle;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.DownloadingTerrainScreen;
+          import net.minecraft.client.gui.screen.Screen;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(DownloadingTerrainScreen.class)
+          public class DownloadingTerrainScreenMixin {
+              @Inject(method = "tick", at = @At("HEAD"), cancellable = true)
+              private void noendanim$close(CallbackInfo ci) {
+                  if (!Toggle.skipEnd) return;
+                  ((Screen) (Object) this).close();
+                  ci.cancel();
+              }
+
+              @Inject(method = "render", at = @At("HEAD"), cancellable = true)
+              private void noendanim$hide(DrawContext context, int mouseX, int mouseY, float delta, CallbackInfo ci) {
+                  if (Toggle.skipEnd) ci.cancel();
+              }
+          }
+          END
+          mkdir -p src/main/java/com/noendanim/mixin
+          cat > src/main/java/com/noendanim/mixin/GameWonMixin.java <<'END'
+          package com.noendanim.mixin;
+
+          import com.autototem.Toggle;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.network.ClientPlayNetworkHandler;
+          import net.minecraft.network.packet.c2s.play.ClientStatusC2SPacket;
+          import net.minecraft.network.packet.s2c.play.GameStateChangeS2CPacket;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(ClientPlayNetworkHandler.class)
+          public class GameWonMixin {
+              // End Poem dicegat di paketnya, jadi layar yang sedang terbuka tidak tersentuh.
+              @Inject(method = "onGameStateChange", at = @At("HEAD"), cancellable = true)
+              private void noendanim$gameWon(GameStateChangeS2CPacket packet, CallbackInfo ci) {
+                  // Di thread jaringan, biarkan vanilla memindahkan paket ke thread utama dulu.
+                  if (!MinecraftClient.getInstance().isOnThread()) return;
+                  if (!Toggle.skipEnd) return;
+                  if (packet.getReason() != GameStateChangeS2CPacket.GAME_WON) return;
+                  ((ClientPlayNetworkHandler) (Object) this).sendPacket(
+                          new ClientStatusC2SPacket(ClientStatusC2SPacket.Mode.PERFORM_RESPAWN));
+                  ci.cancel();
+              }
+          }
+          END
+          mkdir -p src/main/resources
+          cat > src/main/resources/autototem.mixins.json <<'END'
+          {
+            "required": true,
+            "package": "com.autototem.mixin",
+            "compatibilityLevel": "JAVA_17",
+            "client": ["AutoTotemMixin", "InventoryScreenMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          END
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json <<'END'
+          {
+            "schemaVersion": 1,
+            "id": "endtotem",
+            "version": "2.2.0",
+            "name": "RayquazaClient",
+            "description": "Buatan Rayquaza",
+            "environment": "client",
+            "mixins": [
+              "noendanim.mixins.json",
+              "autototem.mixins.json"
+            ],
+            "depends": {
+              "fabricloader": ">=0.14.0",
+              "minecraft": "1.20.1"
+            },
+            "entrypoints": {
+              "modmenu": [
+                "com.autototem.ModMenuIntegration"
+              ]
+            }
+          }
+          END
+          mkdir -p src/main/resources
+          cat > src/main/resources/noendanim.mixins.json <<'END'
+          {
+            "required": true,
+            "package": "com.noendanim.mixin",
+            "compatibilityLevel": "JAVA_17",
+            "client": ["GameWonMixin", "DownloadingTerrainScreenMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          END
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+      - run: gradle build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: endtotem-jar
+          path: build/libs/*.jar
